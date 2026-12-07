@@ -250,6 +250,14 @@ def get_equity():
     return float(bal.get("equity") or bal.get("balance"))
 
 
+def get_available_margin():
+    data = api("GET", "/openApi/swap/v2/user/balance")
+    bal = data["balance"] if isinstance(data, dict) and "balance" in data else data
+    if isinstance(bal, list):
+        bal = [b for b in bal if b.get("asset") == "USDT"][0]
+    return float(bal.get("availableMargin") or 0)
+
+
 def is_hedge_mode():
     data = api("GET", "/openApi/swap/v1/positionSide/dual")
     return str(data.get("dualSidePosition")).lower() == "true"
@@ -535,6 +543,11 @@ def run():
     log(f"setups with a real position: {pos_setups} / {MAX_OPEN_SETUPS} | "
         f"with position or resting orders: {occupied} / {MAX_TOTAL_SETUPS}")
 
+    try:
+        free_margin = get_available_margin()
+    except Exception as e:
+        log(f"could not read available margin: {e}")
+        free_margin = None
     # 4. place orders for new setups (best-ranked coins first)
     for rank, symbol, rob, last_idx, want in sorted(setups, key=lambda s: s[0]):
         if not want:
@@ -545,7 +558,7 @@ def run():
             placed_before = get_recent_cids(symbol, pprec=pprec)
             placed_before |= price_keys(symbol, open_orders, pprec)    # currently open orders too
         except Exception as e:
-            notify(f"Could not check order history for {symbol}, NOT placing (safety): {e}")
+            log(f"Could not check order history for {symbol}, NOT placing (safety): {e}")
             continue
         todo = [lb for lb in want if cids[lb] not in placed_before
                 and entry_key(symbol, rob["prices"][lb], pprec) not in placed_before]
@@ -567,11 +580,24 @@ def run():
             full_set = [lb for lb in ENTRY_LABELS if rob["pct"][lb] > MIN_RISK]   # whole setup, so leverage stays stable
             lev, why = pick_leverage(rob, full_set, equity)
             if lev is None:
-                notify(f"{symbol}: setup skipped, {why}")
+                log(f"{symbol}: setup skipped, {why}")
                 if not already_in:
                     occupied -= 1
                 continue
             log(f"  {symbol}: leverage {why}")
+        # skip quietly if there is not enough free margin for the orders we are about to place
+        need_margin = 0.0
+        for lb in todo:
+            d = abs(rob["prices"][lb] - rob["sl"])
+            if d > 0:
+                need_margin += (equity * RISK_PCT / 3.0) * rob["prices"][lb] / d / max(lev, 1)
+        if not DRY_RUN and free_margin is not None and free_margin < need_margin * 1.05:
+            log(f"  {symbol}: not enough free margin (need ~{need_margin:.2f}, free {free_margin:.2f}), skipped")
+            if not already_in:
+                occupied -= 1
+            continue
+        if free_margin is not None:
+            free_margin -= need_margin
         busy_symbols = real_short_symbols | {o.get("symbol") for o in open_orders}
         if not DRY_RUN and symbol not in busy_symbols:      # never change leverage under an open trade or order
             ensure_margin_and_leverage(symbol, hedge, lev)
@@ -583,7 +609,7 @@ def run():
                 else:
                     log(f"  {symbol} {lb}: not placed: {desc}")
             except Exception as e:
-                notify(f"ORDER FAILED {symbol} {lb}: {e}")
+                log(f"ORDER FAILED {symbol} {lb}: {e}")
 
     # 5. make sure every open short has a stop loss
     protect_positions(setups, positions, hedge, contracts)
