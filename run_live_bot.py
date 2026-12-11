@@ -580,6 +580,7 @@ def run():
         if resting:
             resting_margin += need
         cands.append(dict(key=idx, rank=rank, dist=dist, need=need, symbol=symbol))
+    pos_setup_count = max(pos_setup_count, len(real_syms0))      # every real open trade counts, even if its setup has expired
     slots = max(MAX_OPEN_SETUPS - pos_setup_count, 0)
     budget = None if free_now is None else free_now + resting_margin
     chosen = select_book(cands, slots, budget)
@@ -641,6 +642,7 @@ def run():
             pos_setups += 1
         if has_pos or has_ord:
             occupied += 1
+    pos_setups = max(pos_setups, len(real_short_symbols))
     log(f"setups with a real position: {pos_setups} / {MAX_OPEN_SETUPS} | "
         f"with position or resting orders: {occupied} / {MAX_TOTAL_SETUPS}")
 
