@@ -54,14 +54,15 @@ MIN_BARS, MAX_BARS, MIN_RISK = 10, 60, 0.02
 CANDLE_MS = 4 * 3600 * 1000
 ENTRY_LABELS = ("top", "mid", "bottom")
 
-# Approved list, strongest evidence first. Edit freely.
-TIER_A = ["ILV-USDT", "XLM-USDT", "ZK-USDT", "NEO-USDT", "AEVO-USDT",
-          "LUNC-USDT", "QNT-USDT", "RVN-USDT", "YFI-USDT"]
-TIER_B = ["WLFI-USDT", "POLYX-USDT", "CGPT-USDT", "ZIL-USDT", "0G-USDT", "ATH-USDT",
-          "MANA-USDT", "NEAR-USDT", "PI-USDT", "STRK-USDT", "1000SHIB-USDT", "ONDO-USDT",
-          "BTC-USDT", "ROSE-USDT", "XAI-USDT", "IMX-USDT", "1000PEPE-USDT", "MINA-USDT",
-          "CAKE-USDT", "DOT-USDT", "F-USDT", "TURBO-USDT", "AVNT-USDT", "DEEP-USDT",
-          "XPIN-USDT", "TAO-USDT"]
+# Approved list, best to worst (sorted by backtest avg R per trade minus a penalty for few trades).
+# Tier A first, then Tier B. The bot places setups in this order.
+TIER_A = ["ZK-USDT", "ILV-USDT", "AEVO-USDT", "LUNC-USDT", "QNT-USDT", "NEO-USDT",
+          "XLM-USDT", "YFI-USDT", "RVN-USDT"]
+TIER_B = ["WLFI-USDT", "0G-USDT", "CGPT-USDT", "AVNT-USDT", "PI-USDT", "DEEP-USDT",
+          "F-USDT", "XPIN-USDT", "STRK-USDT", "ATH-USDT", "1000SHIB-USDT", "NEAR-USDT",
+          "XAI-USDT", "POLYX-USDT", "ONDO-USDT", "1000PEPE-USDT", "TURBO-USDT", "TAO-USDT",
+          "ZIL-USDT", "IMX-USDT", "MANA-USDT", "MINA-USDT", "CAKE-USDT", "ROSE-USDT",
+          "BTC-USDT", "DOT-USDT"]
 
 
 def approved_list():
@@ -444,6 +445,28 @@ def ensure_margin_and_leverage(symbol, hedge, leverage=None):
             log(f"  note: {path} for {symbol}: {e}")
 
 
+
+# ------------------------------------------------------------------ order book selection
+BOOK_BUCKET = float(os.environ.get("BOOK_BUCKET_PCT", "1")) / 100.0   # setups within the same 1% distance band tie, then list order decides
+
+
+def select_book(cands, slots, budget):
+    """Decide which setups (one per coin) get limit orders on BingX.
+    cands: list of dicts with keys: key, rank (list position, 0 = best), dist (fraction price must move up
+    to reach the setup's nearest entry), need (margin needed).
+    Closest setup wins; setups in the same distance band are ordered by list rank.
+    Returns the set of keys that go on the book."""
+    order = sorted(cands, key=lambda c: (int(c["dist"] / BOOK_BUCKET), c["rank"], c["dist"]))
+    chosen, used = set(), 0.0
+    for c in order:
+        if len(chosen) >= slots:
+            break
+        if budget is not None and used + c["need"] > budget:
+            continue                       # does not fit, a later (farther / lower) one might
+        chosen.add(c["key"])
+        used += c["need"]
+    return chosen
+
 # ------------------------------------------------------------------ main run
 def run():
     log(f"=== run start | DRY_RUN={DRY_RUN} RISK_PCT={RISK_PCT*100:.2f}% MAX_OPEN={MAX_OPEN_SETUPS} "
@@ -461,6 +484,7 @@ def run():
     desired_cids = set()
     cid_info = {}
     failed_symbols = set()
+    last_close_by = {}
     for rank, symbol in enumerate(approved_list()):
         if symbol not in contracts:
             log(f"  {symbol}: not listed on BingX perpetuals, skipped")
@@ -473,6 +497,7 @@ def run():
             _, robs, n = scan_series(df, skip_activation_fill=True)
             last_idx = n - 1
             last_close = float(df["close"].iloc[-1])
+            last_close_by[symbol] = last_close
             live_high = float(df.attrs.get("live_high", 0.0))
             for rob in robs:
                 want = desired_entries(rob, last_idx)
@@ -498,6 +523,82 @@ def run():
             log(f"  {symbol}: scan failed: {e}")
             failed_symbols.add(symbol)
         time.sleep(0.15)
+
+    # 1b. choose which setups are on the book: closest setup wins, list order breaks ties
+    ours_open0 = [o for o in open_orders if order_cid(o).startswith("OR")
+                  and o.get("symbol") in approved_list()]
+    open_cids0 = {order_cid(o) for o in ours_open0}
+    real_syms0 = set()
+    for p in positions:
+        try:
+            if abs(float(p.get("positionAmt") or 0)) > 0:
+                real_syms0.add(p.get("symbol"))
+        except Exception:
+            pass
+    try:
+        free_now = get_available_margin()
+    except Exception as e:
+        log(f"could not read available margin: {e}")
+        free_now = None
+    pos_setup_count = 0
+    cands = []          # one candidate per coin: its closest valid setup
+    best_per_coin = {}
+    for idx, (rank, symbol, rob, last_idx, want) in enumerate(setups):
+        pp0 = int(contracts[symbol].get("pricePrecision", 6))
+        has_pos0 = bool(rob["open"]) and symbol in real_syms0
+        if has_pos0:
+            pos_setup_count += 1              # an open trade keeps its setup untouched
+            continue
+        if not want or symbol in real_syms0:
+            if symbol in real_syms0:
+                setups[idx] = (rank, symbol, rob, last_idx, [])     # coin already in a trade, no second setup
+            continue
+        lc = last_close_by.get(symbol)
+        if not lc:
+            continue
+        dist = max(0.0, (min(rob["prices"][lb] for lb in want) - lc) / lc)
+        if symbol not in best_per_coin or dist < best_per_coin[symbol][0]:
+            best_per_coin[symbol] = (dist, idx)
+    resting_margin = 0.0
+    for symbol, (dist, idx) in best_per_coin.items():
+        rank, _, rob, last_idx, want = setups[idx]
+        lev = LEVERAGE
+        if AUTO_LEVERAGE:
+            full_set0 = [lb for lb in ENTRY_LABELS if rob["pct"][lb] > MIN_RISK]
+            lev, _why = pick_leverage(rob, full_set0, equity)
+            if lev is None:
+                continue
+        need = 0.0
+        for lb in want:
+            d = abs(rob["prices"][lb] - rob["sl"])
+            if d > 0:
+                need += (equity * RISK_PCT / 3.0) * rob["prices"][lb] / d / max(lev, 1)
+        pp0 = int(contracts[symbol].get("pricePrecision", 6))
+        okeys = price_keys(symbol, open_orders, pp0)
+        resting = any(make_cid(symbol, rob["ob_time"], lb) in open_cids0
+                      or entry_key(symbol, rob["prices"][lb], pp0) in okeys for lb in ENTRY_LABELS)
+        if resting:
+            resting_margin += need
+        cands.append(dict(key=idx, rank=rank, dist=dist, need=need, symbol=symbol))
+    slots = max(MAX_OPEN_SETUPS - pos_setup_count, 0)
+    budget = None if free_now is None else free_now + resting_margin
+    chosen = select_book(cands, slots, budget)
+    for c in sorted(cands, key=lambda c: (int(c["dist"] / BOOK_BUCKET), c["rank"])):
+        log(f"  book: {c['symbol']} {'ON ' if c['key'] in chosen else 'off'} "
+            f"(price {c['dist']*100:.1f}% below its nearest entry, list #{c['rank']+1}, needs ~{c['need']:.2f} margin)")
+    for c in cands:
+        if c["key"] not in chosen:
+            rank, symbol, rob, last_idx, want = setups[c["key"]]
+            setups[c["key"]] = (rank, symbol, rob, last_idx, [])
+    # setups that are not the coin's closest are off the book too
+    keep_idx = {idx for (_d, idx) in best_per_coin.values()}
+    for idx, (rank, symbol, rob, last_idx, want) in enumerate(setups):
+        if want and idx not in keep_idx and not (bool(rob["open"]) and symbol in real_syms0):
+            setups[idx] = (rank, symbol, rob, last_idx, [])
+    desired_cids = set()
+    for rank, symbol, rob, last_idx, want in setups:
+        for lb in want:
+            desired_cids.add(make_cid(symbol, rob["ob_time"], lb))
 
     # 2. cancel our stale orders
     ours_open = [o for o in open_orders if order_cid(o).startswith("OR")
